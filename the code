@@ -1,0 +1,152 @@
+from flask import Flask, request, jsonify, Response
+import requests
+import json
+import time
+from typing import Generator
+
+app = Flask(__name__)
+
+# Configuration
+NVIDIA_API_KEY = "your_nvidia_api_key_here"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+# Model mapping (map OpenAI model names to NVIDIA NIM models)
+MODEL_MAPPING = {
+    "gpt-3.5-turbo": "meta/llama-3.1-8b-instruct",
+    "gpt-4": "meta/llama-3.1-70b-instruct",
+    "gpt-4-turbo": "meta/llama-3.1-405b-instruct"
+}
+
+def convert_messages(messages):
+    """Convert OpenAI format messages to NVIDIA NIM format if needed"""
+    return messages
+
+def stream_response(nvidia_response) -> Generator[str, None, None]:
+    """Stream the response in OpenAI format"""
+    for line in nvidia_response.iter_lines():
+        if line:
+            line = line.decode('utf-8')
+            if line.startswith('data: '):
+                data = line[6:]
+                if data.strip() == '[DONE]':
+                    yield f"data: [DONE]\n\n"
+                    break
+                
+                try:
+                    parsed = json.loads(data)
+                    # Convert NVIDIA format to OpenAI format
+                    openai_chunk = {
+                        "id": parsed.get("id", f"chatcmpl-{int(time.time())}"),
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": parsed.get("model", "gpt-3.5-turbo"),
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "content": parsed.get("choices", [{}])[0].get("delta", {}).get("content", "")
+                            },
+                            "finish_reason": parsed.get("choices", [{}])[0].get("finish_reason")
+                        }]
+                    }
+                    yield f"data: {json.dumps(openai_chunk)}\n\n"
+                except json.JSONDecodeError:
+                    continue
+
+@app.route('/v1/chat/completions', methods=['POST'])
+def chat_completions():
+    try:
+        data = request.json
+        
+        # Get the model and map it to NVIDIA model
+        openai_model = data.get('model', 'gpt-3.5-turbo')
+        nvidia_model = MODEL_MAPPING.get(openai_model, "meta/llama-3.1-8b-instruct")
+        
+        # Prepare the request for NVIDIA NIM
+        nvidia_payload = {
+            "model": nvidia_model,
+            "messages": convert_messages(data.get('messages', [])),
+            "temperature": data.get('temperature', 0.7),
+            "top_p": data.get('top_p', 1.0),
+            "max_tokens": data.get('max_tokens', 1024),
+            "stream": data.get('stream', False)
+        }
+        
+        headers = {
+            "Authorization": f"Bearer {NVIDIA_API_KEY}",
+            "Content-Type": "application/json"
+        }
+        
+        # Make request to NVIDIA NIM
+        nvidia_response = requests.post(
+            f"{NVIDIA_BASE_URL}/chat/completions",
+            headers=headers,
+            json=nvidia_payload,
+            stream=nvidia_payload['stream']
+        )
+        
+        if nvidia_payload['stream']:
+            # Return streaming response
+            return Response(
+                stream_response(nvidia_response),
+                mimetype='text/event-stream',
+                headers={
+                    'Cache-Control': 'no-cache',
+                    'X-Accel-Buffering': 'no'
+                }
+            )
+        else:
+            # Return non-streaming response
+            nvidia_data = nvidia_response.json()
+            
+            # Convert to OpenAI format
+            openai_response = {
+                "id": nvidia_data.get("id", f"chatcmpl-{int(time.time())}"),
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": openai_model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": nvidia_data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                    },
+                    "finish_reason": nvidia_data.get("choices", [{}])[0].get("finish_reason", "stop")
+                }],
+                "usage": nvidia_data.get("usage", {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0
+                })
+            }
+            
+            return jsonify(openai_response)
+            
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/v1/models', methods=['GET'])
+def list_models():
+    """Return available models in OpenAI format"""
+    models = [
+        {
+            "id": model_name,
+            "object": "model",
+            "created": int(time.time()),
+            "owned_by": "nvidia"
+        }
+        for model_name in MODEL_MAPPING.keys()
+    ]
+    
+    return jsonify({
+        "object": "list",
+        "data": models
+    })
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({"status": "healthy"})
+
+if __name__ == '__main__':
+    # For production, use a proper WSGI server like gunicorn
+    # gunicorn -w 4 -b 0.0.0.0:8000 app:app
+    app.run(host='0.0.0.0', port=8000, debug=True)
